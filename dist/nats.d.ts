@@ -137,7 +137,7 @@ export declare function get_nats_consumer(connection: ScopedNatsConnection | Nat
  * and `filter_subjects`; an empty config delivers every message currently in
  * the stream and onward. `DeliverPolicy.New` is sent to the server as a start
  * sequence just past the stream's last message, so that a consumer recreated
- * before its first message doesn't redeliver the stream.
+ * before it has delivered a message doesn't redeliver the stream.
  * @param options - JetStream client options accepted by @nats-io/jetstream jetstream().
  * @returns An operation yielding a scoped JetStream consumer handle whose
  * server-side consumer lives until the acquiring scope exits.

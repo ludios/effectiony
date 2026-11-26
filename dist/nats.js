@@ -476,30 +476,37 @@ function* delete_ephemeral_consumer(consumer, stream_name) {
     }
 }
 /**
- * Replace `DeliverPolicy.New` with a start sequence just past the stream's
- * last message.
+ * Copy the ordered consumer options, replacing `DeliverPolicy.New` with a
+ * start sequence just past the stream's last message.
  *
- * An ordered consumer that the client recreates (e.g. after a server restart)
- * starts at the sequence after the last message it received, or at sequence 1
- * if it received none; its cursor starts at `opt_start_seq - 1`, or at 0
- * without one. So a `DeliverPolicy.New` consumer recreated before its first
- * message would redeliver the whole stream. A start sequence gives the cursor
- * a real position from the start. A message published between the stream
- * lookup and the consumer's creation is delivered too.
+ * nats.js keeps a cursor for each ordered consumer: the stream sequence of
+ * the last message delivered, or `opt_start_seq - 1` before any delivery (0
+ * without an `opt_start_seq`). It recreates the consumer (e.g. after a server
+ * restart) at the cursor plus 1. So without a start sequence, a
+ * `DeliverPolicy.New` consumer recreated before it has delivered a message
+ * would redeliver every message in the stream.
+ *
+ * As with a consumer that has delivered messages, a stream deleted and
+ * recreated under the same name restarts its sequences below the cursor; the
+ * recreated consumer then skips messages until the new stream passes it.
+ * A message published between the stream lookup and the consumer's creation
+ * is delivered.
  *
  * @param stream_client - The JetStream client, for looking up the stream.
  * @param stream_name - The stream that the consumer will read.
- * @param ordered_options - The caller's ordered consumer options.
- * @returns The options to create the consumer with; unchanged unless their
- * `deliver_policy` is `DeliverPolicy.New`.
+ * @param ordered_options - The caller's ordered consumer options; not
+ * modified (nats.js writes a `name_prefix` into the options it is given).
+ * @returns The options to create the consumer with.
  */
 function* start_after_last_message(stream_client, stream_name, ordered_options) {
     if (ordered_options.deliver_policy !== DeliverPolicy.New) {
-        return ordered_options;
+        return { ...ordered_options };
     }
-    A.eq(ordered_options.opt_start_seq, undefined, "DeliverPolicy.New takes no opt_start_seq");
+    A.eq(ordered_options.opt_start_seq, undefined, "DeliverPolicy.New doesn't take an opt_start_seq");
+    A.eq(ordered_options.opt_start_time, undefined, "DeliverPolicy.New doesn't take an opt_start_time");
     const stream = yield* until(stream_client.streams.get(stream_name));
-    const info = yield* until(stream.info());
+    // streams.get() has just fetched the stream's info.
+    const info = yield* until(stream.info(true));
     return { ...ordered_options, deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: info.state.last_seq + 1 };
 }
 /**
@@ -524,7 +531,7 @@ function* start_after_last_message(stream_client, stream_name, ordered_options) 
  * and `filter_subjects`; an empty config delivers every message currently in
  * the stream and onward. `DeliverPolicy.New` is sent to the server as a start
  * sequence just past the stream's last message, so that a consumer recreated
- * before its first message doesn't redeliver the stream.
+ * before it has delivered a message doesn't redeliver the stream.
  * @param options - JetStream client options accepted by @nats-io/jetstream jetstream().
  * @returns An operation yielding a scoped JetStream consumer handle whose
  * server-side consumer lives until the acquiring scope exits.
