@@ -319,6 +319,37 @@ describe("use_ordered_nats_consumer", () => {
 		});
 	});
 
+	it("doesn't replay the backlog when a DeliverPolicy.New consumer is recreated before its first message", async () => {
+		const stream_name = unique_name("ordered_new_recreated");
+		const subject = `${stream_name}.events`;
+		const received = await run(function* () {
+			const connection = yield* use_nats_connection({ servers: server.url });
+			const manager = yield* nats_jetstream_manager(connection);
+			yield* ensure_nats_stream(manager, stream_name, { subjects: [subject] });
+			const client = nats_jetstream(connection);
+			yield* until(client.publish(subject, "stale 0"));
+			yield* until(client.publish(subject, "stale 1"));
+			const consumer = yield* use_ordered_nats_consumer(connection, stream_name, {
+				deliver_policy: DeliverPolicy.New,
+			});
+			// Short pulls, so that the client notices the deletion below (by
+			// missed heartbeats) within a second or two.
+			const messages = yield* use_nats_consumer_messages(consumer, { expires: 1000 });
+			// The client recreates a consumer that the server lost, as after a
+			// server restart.
+			const consumers = yield* until(manager.consumers.list(stream_name).next());
+			expect(consumers.length).toBe(1);
+			yield* until(manager.consumers.delete(stream_name, consumers[0]!.name));
+			yield* until(client.publish(subject, "fresh"));
+			const result = yield* messages.next();
+			if (result.done) {
+				throw new Error("consumer stream ended before delivering a message");
+			}
+			return result.value.string();
+		});
+		expect(received).toBe("fresh");
+	}, 20_000);
+
 	it("delivers a snapshot with DeliverPolicy.LastPerSubject", async () => {
 		const stream_name = unique_name("ordered_last_per_subject");
 		const received: string[] = [];

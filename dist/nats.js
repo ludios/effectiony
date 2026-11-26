@@ -12,7 +12,7 @@
 import { A } from "ayy";
 import { action, resource, spawn, until } from "effection";
 import { ClosedConnectionError, DrainingConnectionError, connect as node_connect, } from "@nats-io/transport-node";
-import { JetStreamApiCodes, JetStreamApiError, jetstream as create_jetstream, jetstreamManager as create_jetstream_manager, } from "@nats-io/jetstream";
+import { DeliverPolicy, JetStreamApiCodes, JetStreamApiError, jetstream as create_jetstream, jetstreamManager as create_jetstream_manager, } from "@nats-io/jetstream";
 import { getLogger } from "@logtape/logtape";
 const logger = getLogger(["effectiony", "nats"]);
 const expected_connection_drain_errors = [ClosedConnectionError, DrainingConnectionError];
@@ -476,6 +476,33 @@ function* delete_ephemeral_consumer(consumer, stream_name) {
     }
 }
 /**
+ * Replace `DeliverPolicy.New` with a start sequence just past the stream's
+ * last message.
+ *
+ * An ordered consumer that the client recreates (e.g. after a server restart)
+ * starts at the sequence after the last message it received, or at sequence 1
+ * if it received none; its cursor starts at `opt_start_seq - 1`, or at 0
+ * without one. So a `DeliverPolicy.New` consumer recreated before its first
+ * message would redeliver the whole stream. A start sequence gives the cursor
+ * a real position from the start. A message published between the stream
+ * lookup and the consumer's creation is delivered too.
+ *
+ * @param stream_client - The JetStream client, for looking up the stream.
+ * @param stream_name - The stream that the consumer will read.
+ * @param ordered_options - The caller's ordered consumer options.
+ * @returns The options to create the consumer with; unchanged unless their
+ * `deliver_policy` is `DeliverPolicy.New`.
+ */
+function* start_after_last_message(stream_client, stream_name, ordered_options) {
+    if (ordered_options.deliver_policy !== DeliverPolicy.New) {
+        return ordered_options;
+    }
+    A.eq(ordered_options.opt_start_seq, undefined, "DeliverPolicy.New takes no opt_start_seq");
+    const stream = yield* until(stream_client.streams.get(stream_name));
+    const info = yield* until(stream.info());
+    return { ...ordered_options, deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: info.state.last_seq + 1 };
+}
+/**
  * Create an ordered (ephemeral) JetStream consumer and scope its lifetime.
  *
  * An ordered consumer is the ephemeral counterpart to the durable consumers
@@ -495,7 +522,9 @@ function* delete_ephemeral_consumer(consumer, stream_name) {
  * @param stream_name - The stream to consume.
  * @param ordered_options - Ordered consumer options, e.g. `deliver_policy`
  * and `filter_subjects`; an empty config delivers every message currently in
- * the stream and onward.
+ * the stream and onward. `DeliverPolicy.New` is sent to the server as a start
+ * sequence just past the stream's last message, so that a consumer recreated
+ * before its first message doesn't redeliver the stream.
  * @param options - JetStream client options accepted by @nats-io/jetstream jetstream().
  * @returns An operation yielding a scoped JetStream consumer handle whose
  * server-side consumer lives until the acquiring scope exits.
@@ -503,7 +532,8 @@ function* delete_ephemeral_consumer(consumer, stream_name) {
 export function use_ordered_nats_consumer(connection, stream_name, ordered_options = {}, options = {}) {
     return resource(function* (provide) {
         const stream_client = nats_jetstream(connection, options);
-        const consumer = yield* acquire_with_discard(() => stream_client.consumers.get(stream_name, ordered_options), delete_discarded_consumer, "nats.consumer.ordered");
+        const config = yield* start_after_last_message(stream_client, stream_name, ordered_options);
+        const consumer = yield* acquire_with_discard(() => stream_client.consumers.get(stream_name, config), delete_discarded_consumer, "nats.consumer.ordered");
         logger.info("created ephemeral NATS JetStream consumer for stream {stream_name}", { stream_name });
         try {
             yield* provide(create_scoped_consumer(consumer));
